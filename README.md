@@ -16,6 +16,75 @@
 
 An end-to-end AI loss-prevention platform designed to emulate real retail operations, not just computer-vision demos. The system combines live object detection, behavioral pattern analysis, zone-aware trajectory reasoning, POS cross-checks, incident packaging, and an agentic copilot for operator guidance.
 
+<p align="center">
+  <img src="assets/console-queue.jpg" alt="Review queue: open alerts ranked by risk, item value and age, with the selected alert's reasoning chain, POS check and decision buttons" width="100%" />
+</p>
+
+## The problem it solves
+
+Retail shrink costs the industry over $100 billion a year, and most of the
+camera analytics sold against it fail for the same reason: **alert fatigue**.
+When most alerts are false, staff stop looking, and the system is switched off.
+The expensive mistakes are the opposite ones too: stopping a customer who paid
+because a till was offline, or a camera's thresholds nobody has tuned since
+installation.
+
+This platform is built around the review loop, not the detector:
+
+- **One queue, ranked by what matters.** Open alerts ordered by risk × item
+  value × age, with a review SLA, so a staff member on the floor sees the $89
+  phone before the $1.20 apple, and nothing sits forever.
+- **Every decision makes the system better.** Confirm theft, false alarm or
+  escalate to security; the decisions feed alert precision per camera and a
+  concrete tuning recommendation ("raise cam-01 to 0.74: removes 13 of 16
+  false alarms, keeps 17 of 19 thefts").
+- **No accusation without evidence.** An alert only escalates when the POS was
+  actually checked. If the POS is unreachable, the alert is marked *needs
+  review* with the reason, never escalated as theft.
+- **Plugs into existing tools.** Slack alerts and HMAC-signed webhooks for case
+  management, SIEM or ticketing; CSV and JSON evidence exports with a full
+  audit trail.
+
+## What's new in 0.6
+
+| | |
+|---|---|
+| **Operator console (new)** | Replaces the old dashboard. Review queue with keyboard triage (`J`/`K`, `C` confirm, `F` false alarm, `E` escalate), alert detail with the reasoning chain, POS check, evidence and audit trail, a live camera view with detection overlay and zone map, and an Insights page with per-camera precision and tuning advice. Dark and light themes, works on a phone. |
+| **Review operations API** | `GET /incidents/queue` (priority, age, SLA flags), `GET /analytics/summary` (precision overall and per camera, value confirmed, value at risk, median time to review, threshold recommendation), `GET /incidents/{id}`, `POST /demo/seed` (two-week sample history). |
+| **Item values** | SKU prices from your item master (`SKU_CATALOG_PATH`, JSON) so the queue and reports speak in money. |
+| **Alert delivery that works** | Slack Block Kit messages and a signed generic webhook (`ALERT_WEBHOOK_URL`, `ALERT_WEBHOOK_SECRET`, `X-Signature-256`), with a local outbox for audit. |
+
+### Fixed in 0.6
+
+- **POS outages became theft alerts.** When the POS could not be reached, the
+  incident was treated as "no matching scan", given a confidence bonus and
+  escalated. It is now `needs_review`, gets no bonus, and the reasoning chain
+  says the scan was not verified.
+- **The POS window was anchored on "now".** Any delay between the event and
+  the check (a backed-up queue, replayed footage) missed the real scan. The
+  client now sends the event time and the POS searches around it.
+- **Cameras shared detector state.** One pipeline served every camera, so a
+  pickup on one camera plus a disappearance on another could raise an alert.
+  Each store/camera now has its own pipeline.
+- **Slack was never called.** The webhook URL was read and ignored; alerts went
+  only to a local file while the console reported them dispatched.
+- **`POST /vision/observations` had no auth.** Anyone could create incidents;
+  it now requires the API token like every other write.
+- **The audit trail could contradict the action.** The reasoning chain said
+  RESOLVED for low-confidence mismatches that were escalated anyway; both now
+  come from one decision function.
+- **"Mark reviewed" erased decisions.** It overwrote approved/dismissed with
+  "reviewed", removing the outcome from every metric. It now adds a note and
+  keeps the decision.
+- **Review errors all looked the same.** Unknown incident, unknown action and
+  "already decided" returned `200 {"ok": false}`; they are now 404, 422 and 409.
+- **CSV exports were open to formula injection** (CWE-1236) through SKUs and
+  notes; cells are neutralised.
+- **Clips ignored `CLIPS_DIR`** and always cut the first seconds of the source
+  video; they are now centred on the event when the recording start time is set.
+- **Demo endpoints were live in production**; they are now off unless
+  `DEMO_ENABLED=true` outside development.
+
 ## Business outcomes this demonstrates
 
 - Reduce false-positive alerts by validating suspicious behavior against POS signals.
@@ -72,9 +141,21 @@ flowchart LR
 - Audit timeline + evidence package per incident (clip, detector snapshot, POS correlation, reasoning chain).
 - Production role policy for review/export operations and request correlation headers.
 
-## Visual dashboard
+## Operator console
 
-Open `http://localhost:8080/` to access a polished operations dashboard with:
+Open `http://localhost:8080/`. Click **Load sample history** to fill it with a
+two-week, partly reviewed history across three stores.
+
+<details>
+<summary><b>More screens</b>: Insights, light theme</summary>
+<br>
+<img src="assets/console-insights.jpg" alt="Insights: per-camera alert precision, confirmed value and tuning advice" width="100%">
+<img src="assets/console-light.jpg" alt="Review queue in the light theme" width="100%">
+</details>
+
+<details>
+<summary>Previous dashboard feature list (0.5)</summary>
+
 - **Command-center UI:** workspace tabs (Live / Cases / Intel), fixed right operator dock (collapsible), NVR-style feed controls (grid, fullscreen, snapshot), and enterprise dark theme
 - Live camera/simulated feed with detection HUD
 - **Site context:** store/camera IDs on each observation (persisted on incidents + filterable in the incident feed)
@@ -87,6 +168,8 @@ Open `http://localhost:8080/` to access a polished operations dashboard with:
 - Behavioral timeline (micro-behavior chips)
 - Zone map + trajectory verdict + checkout/exit probability bars
 - One-click advanced theft scenario simulation
+
+</details>
 
 ## Core intelligence modules
 
@@ -167,20 +250,12 @@ Recommended starting config for your laptop GPU:
 After training, point the live detector to your custom checkpoint:
 
 ```powershell
-$env:DETECTOR_MODEL_PATH = "C:\Users\nikhi_d2rd8hd\runs\detect\runs\train\retail-rtx3050-run1\weights\best.pt"
+$env:DETECTOR_MODEL_PATH = "runs\detect\train\weights\best.pt"
 $env:DETECTOR_DEVICE = "cuda:0"
 uvicorn src.agent.main:app --reload --port 8080
 ```
 
-Detector performance profiles in dashboard:
-- `High-Speed`: lower input width, faster interval, higher confidence threshold
-- `Balanced`: default profile for day-to-day use
-- `High-Accuracy`: larger input width, slower interval, lower threshold for recall
-
-Shortcuts:
-- `1` -> High-Speed
-- `2` -> Balanced
-- `3` -> High-Accuracy
+The Live camera page has a minimum-confidence slider for the overlay.
 
 Run mock POS in another terminal:
 
@@ -193,8 +268,12 @@ Health checks:
 - Agent: `http://localhost:8080/health`
 - Mock POS: `http://localhost:8081/health`
 
-Demo endpoints:
-- `GET /` dashboard UI
+Endpoints:
+- `GET /` operator console
+- `GET /incidents/queue` open alerts in review order, with age and SLA flags
+- `GET /incidents/{incident_id}` one incident with its reasoning chain and audit trail
+- `GET /analytics/summary?days=30` precision overall and per camera, value confirmed and at risk, time to review, threshold advice
+- `POST /demo/seed` load a two-week sample history (development / `DEMO_ENABLED`)
 - `POST /demo/run` run multi-stage theft scenario with zone progression
 - `GET /vision/events` suspicious event stream
 - `POST /vision/detect-frame` real-time object detection for UI overlay
@@ -260,9 +339,10 @@ API_TOKEN=<strong-random-token>
 - Payload size guard for detection frame uploads
 
 Sensitive routes that support API token:
+- `POST /vision/observations`
 - `POST /vision/detect-frame`
 - `POST /incidents/{incident_id}/review`
-- `POST /demo/run`
+- `POST /demo/run`, `POST /demo/seed` (and both are off outside development unless `DEMO_ENABLED=true`)
 - `GET /incidents/export.csv`
 - `GET /incidents/{incident_id}/evidence`
 
@@ -286,9 +366,27 @@ docker compose up --build
 - Day 6: Slack incident cards + operational hardening
 - Day 7: polishing, tests, benchmark notes, and demo assets
 
+## Alert integrations
+
+```text
+SLACK_WEBHOOK_URL=https://hooks.slack.com/services/...      # Block Kit alert
+ALERT_WEBHOOK_URL=https://cases.example.com/hooks/retail    # any HTTPS endpoint
+ALERT_WEBHOOK_SECRET=<random secret>                        # signs the body
+SKU_CATALOG_PATH=./config/sku_prices.json                   # {"sku-123": 24.99, ...}
+REVIEW_SLA_MINUTES=15
+```
+
+Webhook requests carry `X-Signature-Timestamp` and
+`X-Signature-256: sha256=<hex HMAC of "<timestamp>.<body>">`. Verify both and
+reject timestamps older than a few minutes.
+
 ## Validation status
 
-- 14 automated tests passing
+- 43 automated tests passing (`pytest`), lint clean (`ruff`)
+- Review operations: queue ranking, SLA flags, precision, threshold recommendation, distinct review errors, decision preserved on notes
+- POS correctness: outage → needs review, event-anchored window, single verdict function
+- Multi-camera isolation, auth on observations, CSV formula neutralisation
+- Slack + signed webhook delivery and failure reporting, clip centring
 - Behavior engine tests (sequence matching + normal behavior rejection)
 - Zone engine tests (exit/checkout trajectory classification)
 - Reasoning engine tests (escalated/resolved chain generation)
@@ -299,4 +397,4 @@ docker compose up --build
 - Multi-stage intent inference instead of single-trigger alerting
 - Spatially aware trajectory analysis tied to business outcomes
 - Explainable, auditable decision narratives for each incident
-- Premium interactive UI for live monitoring, debugging, and demo storytelling
+- Operator console built for triage speed: keyboard review, SLA, money-ranked queue

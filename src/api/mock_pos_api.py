@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from fastapi import FastAPI
 from pydantic import BaseModel
@@ -18,8 +18,17 @@ def health() -> dict[str, str]:
 
 
 @app.get("/transactions/recent")
-def recent_transactions(sku: str | None = None, window_seconds: int = 60) -> dict[str, list[dict[str, str]]]:
-    now = datetime.now(timezone.utc)
+def recent_transactions(
+    sku: str | None = None, window_seconds: int = 60, around: str | None = None
+) -> dict[str, list[dict[str, str]]]:
+    now = datetime.now(UTC)
+    if around:
+        try:
+            now = datetime.fromisoformat(around.replace("Z", "+00:00"))
+        except ValueError:
+            pass
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=UTC)
     filtered: list[dict[str, str]] = []
     for tx in TRANSACTIONS:
         if sku and tx["item_sku"] != sku:
@@ -36,7 +45,7 @@ def recent_transactions(sku: str | None = None, window_seconds: int = 60) -> dic
 @app.post("/transactions/scan")
 def add_scan(scan: ScanIn) -> dict[str, str]:
     transaction_id = f"tx-{len(TRANSACTIONS) + 1001}"
-    scanned_at = scan.scanned_at or datetime.now(timezone.utc).isoformat()
+    scanned_at = scan.scanned_at or datetime.now(UTC).isoformat()
     TRANSACTIONS.append(
         {
             "transaction_id": transaction_id,

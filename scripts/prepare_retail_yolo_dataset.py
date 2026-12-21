@@ -7,7 +7,6 @@ import shutil
 from collections import defaultdict
 from pathlib import Path
 
-
 RETAIL_RELEVANT_CLASSES = [
     "person",
     "backpack",
@@ -160,7 +159,7 @@ def main() -> None:
         "train_images": train_count,
         "val_images": val_count,
         "classes": RETAIL_RELEVANT_CLASSES,
-        "dataset_yaml": str((out / "dataset.yaml")),
+        "dataset_yaml": str(out / "dataset.yaml"),
     }
     (out / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print(json.dumps(summary, indent=2))

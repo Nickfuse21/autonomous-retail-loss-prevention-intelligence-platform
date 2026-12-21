@@ -9,7 +9,7 @@ for auditability and transparency in loss prevention operations.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from enum import Enum
 
 
@@ -31,7 +31,7 @@ class ChainLink:
 
     def __post_init__(self) -> None:
         if not self.timestamp_utc:
-            self.timestamp_utc = datetime.now(timezone.utc).isoformat()
+            self.timestamp_utc = datetime.now(UTC).isoformat()
 
 
 @dataclass
@@ -75,6 +75,24 @@ class ReasoningChain:
         }
 
 
+ESCALATION_THRESHOLD = 0.5
+
+
+def decide_verdict(pos_matched: bool, pos_available: bool, final_confidence: float) -> str:
+    """
+    The one place the incident outcome is decided.
+
+    The reasoning chain and the incident status used to be decided separately:
+    the chain said RESOLVED for a low-confidence mismatch while the manager
+    escalated it anyway, so the audit trail contradicted the action taken.
+    """
+    if pos_matched:
+        return "RESOLVED"
+    if pos_available and final_confidence > ESCALATION_THRESHOLD:
+        return "ESCALATED"
+    return "NEEDS REVIEW"
+
+
 class ReasoningChainBuilder:
     """Constructs a reasoning chain by accumulating evidence from
     the behavior analyzer, zone engine, and POS client."""
@@ -90,6 +108,7 @@ class ReasoningChainBuilder:
         pos_reason: str,
         observed_sku: str,
         final_confidence: float,
+        pos_available: bool = True,
     ) -> ReasoningChain:
         chain = ReasoningChain(incident_id=incident_id)
 
@@ -123,10 +142,14 @@ class ReasoningChainBuilder:
                 "Zone trajectory data not available for this incident.",
             )
 
+        if pos_available:
+            pos_text = f"POS cross-check: {'Match found' if pos_matched else 'No matching scan'}."
+        else:
+            pos_text = "POS cross-check could not run."
         chain.add(
             ReasoningStep.POS_VALIDATION,
-            f"POS cross-check: {'Match found' if pos_matched else 'No matching scan'}. {pos_reason}",
-            {"pos_matched": pos_matched},
+            f"{pos_text} {pos_reason}",
+            {"pos_matched": pos_matched, "pos_available": pos_available},
         )
 
         risk_factors: list[str] = []
@@ -134,7 +157,7 @@ class ReasoningChainBuilder:
             risk_factors.append("high-confidence behavioral pattern")
         if zone_exit_probability and zone_exit_probability > 0.6:
             risk_factors.append("exit-directed trajectory")
-        if not pos_matched:
+        if pos_available and not pos_matched:
             risk_factors.append("no POS scan match")
 
         chain.add(
@@ -144,7 +167,7 @@ class ReasoningChainBuilder:
             {"risk_factors": risk_factors, "combined_confidence": final_confidence},
         )
 
-        verdict = "ESCALATED" if not pos_matched and final_confidence > 0.5 else "RESOLVED"
+        verdict = decide_verdict(pos_matched, pos_available, final_confidence)
         chain.add(
             ReasoningStep.VERDICT,
             f"Final decision: {verdict}.",

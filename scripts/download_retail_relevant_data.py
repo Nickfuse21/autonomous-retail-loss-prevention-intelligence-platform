@@ -8,7 +8,6 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-
 COCO_ANNOTATIONS_URL = "https://images.cocodataset.org/annotations/annotations_trainval2017.zip"
 COCO_VAL_IMAGES_URL = "https://images.cocodataset.org/zips/val2017.zip"
 RETAIL_RELEVANT_CLASSES = {

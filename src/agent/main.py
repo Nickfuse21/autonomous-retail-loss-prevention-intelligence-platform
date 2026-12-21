@@ -5,22 +5,25 @@ import logging
 import os
 import time
 from collections import defaultdict, deque
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
+import httpx
 from fastapi import FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, PlainTextResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from src.agent.copilot import AgenticCopilotService
-from src.incidents.manager import IncidentManager
-from src.vision.detector import SuspiciousEvent
+from src.incidents import analytics
+from src.incidents.manager import IncidentManager, ReviewError
 from src.vision.detection_service import DetectionService
-from src.vision.pipeline import VisionPipeline
+from src.vision.detector import SuspiciousEvent
+from src.vision.pipeline import PipelineRegistry, VisionPipeline
 from src.vision.schemas import ObservationIn, ObservationResponse, SuspiciousEventOut
+
 
 def _env_int(name: str, default: int) -> int:
     raw = os.getenv(name, "")
@@ -63,14 +66,19 @@ _logger = logging.getLogger("agent.api")
 if not _logger.handlers:
     logging.basicConfig(level=logging.INFO, format="%(message)s")
 
-app = FastAPI(title="Retail Loss Prevention Intelligence Platform", version="0.5.0")
+# The scripted theft scenario writes incidents; keep it out of production unless
+# explicitly enabled.
+DEMO_ENABLED = os.getenv("DEMO_ENABLED", "true" if APP_ENV == "development" else "false").strip().lower() == "true"
+
+app = FastAPI(title="Retail Loss Prevention Intelligence Platform", version="0.6.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=CORS_ALLOWED_ORIGINS,
     allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["*"],
 )
-pipeline = VisionPipeline()
+pipelines = PipelineRegistry()
+pipeline = pipelines.get()  # default camera, used by the demo and legacy views
 incident_manager = IncidentManager()
 detection_service = DetectionService()
 copilot_service = AgenticCopilotService()
@@ -160,11 +168,14 @@ def _enforce_rate_limit(scope: str, request: Request, max_requests: int) -> None
     bucket.append(now)
 
 
-def _serialize_event(event: SuspiciousEvent | None) -> SuspiciousEventOut | None:
+def _serialize_event(
+    event: SuspiciousEvent | None, source: VisionPipeline | None = None
+) -> SuspiciousEventOut | None:
     if event is None:
         return None
-    behavior = pipeline.last_behavior_result
-    zone = pipeline.last_zone_verdict
+    source = source or pipeline
+    behavior = source.last_behavior_result
+    zone = source.last_zone_verdict
     return SuspiciousEventOut(
         event_id=event.event_id,
         event_type=event.event_type,
@@ -179,23 +190,37 @@ def _serialize_event(event: SuspiciousEvent | None) -> SuspiciousEventOut | None
 
 
 @app.post("/vision/observations", response_model=ObservationResponse)
-def ingest_observation(observation: ObservationIn) -> ObservationResponse:
+def ingest_observation(
+    observation: ObservationIn,
+    x_api_token: str | None = Header(default=None, alias="X-API-Token"),
+) -> ObservationResponse:
+    # Observations create incidents, so they need the same token as every
+    # other write. This endpoint used to accept anything from anyone.
+    _require_api_token(x_api_token)
     frame_counter["total"] += 1
-    event = pipeline.ingest_observation(observation)
+    store_id = observation.store_id.strip() or "store-001"
+    camera_id = observation.camera_id.strip() or "cam-01"
+    source = pipelines.get(store_id, camera_id)
+    event = source.ingest_observation(observation)
     if event is not None:
         incident_manager.process_event(
             event,
-            behavior_result=pipeline.last_behavior_result,
-            zone_verdict=pipeline.last_zone_verdict,
-            store_id=observation.store_id.strip() or "store-001",
-            camera_id=observation.camera_id.strip() or "cam-01",
+            behavior_result=source.last_behavior_result,
+            zone_verdict=source.last_zone_verdict,
+            store_id=store_id,
+            camera_id=camera_id,
         )
-    return ObservationResponse(processed=True, event=_serialize_event(event))
+    return ObservationResponse(processed=True, event=_serialize_event(event, source))
 
 
 @app.get("/vision/events", response_model=list[SuspiciousEventOut])
 def list_recent_events() -> list[SuspiciousEventOut]:
-    return [_serialize_event(event) for event in pipeline.recent_events() if event is not None]
+    out = []
+    for key, event in pipelines.recent_events():
+        item = _serialize_event(event, pipelines.get(*key))
+        if item is not None:
+            out.append(item)
+    return out
 
 
 @app.get("/incidents")
@@ -228,7 +253,8 @@ def list_incidents(
 
 class ReviewActionIn(BaseModel):
     action: str
-    notes: str | None = None
+    notes: str | None = Field(default=None, max_length=2000)
+    reviewer: str | None = Field(default=None, max_length=64)
 
 
 class FrameDetectIn(BaseModel):
@@ -251,13 +277,18 @@ def review_incident(
 ) -> dict[str, object]:
     _require_api_token(x_api_token)
     _require_authorized_role(x_actor_role, AUTHZ_REVIEW_ROLES)
-    updated = incident_manager.update_review(
-        incident_id=incident_id,
-        action=payload.action,
-        notes=payload.notes,
-    )
-    if updated is None:
-        return {"ok": False, "error": "incident_not_found"}
+    try:
+        updated = incident_manager.update_review(
+            incident_id=incident_id,
+            action=payload.action,
+            notes=payload.notes,
+            reviewer=payload.reviewer or x_actor_role,
+        )
+    except ReviewError as exc:
+        # Distinct status codes, so a client can tell a typo from a race with
+        # another reviewer. This used to be 200 {"ok": false} for everything.
+        code = {"incident_not_found": 404, "invalid_action": 422, "already_reviewed": 409}
+        raise HTTPException(status_code=code.get(exc.code, 400), detail=exc.code) from exc
     return {"ok": True, "incident": updated.model_dump()}
 
 
@@ -300,14 +331,14 @@ def detect_frame(
 def _copilot_context() -> dict[str, object]:
     incidents = [x.model_dump() for x in incident_manager.list_incidents(count=10)]
     latest = incidents[-1] if incidents else None
-    events = [_serialize_event(e).model_dump() for e in pipeline.recent_events() if e is not None]
+    events = [e.model_dump() for e in list_recent_events()]
     return {
-        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "timestamp_utc": datetime.now(UTC).isoformat(),
         "metrics": metrics(),
         "latest_incident": latest,
         "recent_incidents": incidents,
         "recent_events": events[-8:],
-        "behavior_tail": behavior_history()[-12:],
+        "behavior_tail": behavior_history("store-001", "cam-01")[-12:],
     }
 
 
@@ -384,6 +415,29 @@ def export_incident_evidence(
     return JSONResponse(content=json.loads(bundle))
 
 
+@app.get("/incidents/queue")
+def review_queue(limit: int = Query(default=50, ge=1, le=500)) -> dict[str, object]:
+    """Open incidents in review order: risk x item value, rising with age, with SLA flags."""
+    return {
+        "sla_minutes": analytics.review_sla_minutes(),
+        "items": analytics.review_queue(incident_manager.all_incidents(), limit=limit),
+    }
+
+
+@app.get("/incidents/{incident_id}")
+def get_incident(incident_id: str) -> dict[str, object]:
+    found = incident_manager._repository.get_incident(incident_id)
+    if found is None:
+        raise HTTPException(status_code=404, detail="incident_not_found")
+    return found.model_dump()
+
+
+@app.get("/analytics/summary")
+def analytics_summary(days: int = Query(default=30, ge=1, le=365)) -> dict[str, object]:
+    """Alert precision overall and per camera, SLA, value acted on, threshold advice."""
+    return analytics.summary(incident_manager.all_incidents(), days=days)
+
+
 @app.get("/metrics")
 def metrics() -> dict[str, int]:
     base = incident_manager.metrics()
@@ -415,6 +469,15 @@ def metrics_extended() -> dict[str, object]:
     }
 
 
+def _pos_health() -> dict[str, object]:
+    url = incident_manager._pos_client.base_url
+    try:
+        r = httpx.get(f"{url}/health", timeout=1.0)
+        return {"status": "ok" if r.status_code == 200 else "degraded", "url": url}
+    except httpx.HTTPError:
+        return {"status": "unreachable", "url": url}
+
+
 @app.get("/health/dependencies")
 def health_dependencies() -> dict[str, object]:
     copilot_status = copilot_service.status()
@@ -422,6 +485,7 @@ def health_dependencies() -> dict[str, object]:
         "status": "ok",
         "dependencies": {
             "incident_repository": "ok",
+            "pos": _pos_health(),
             "copilot": copilot_status,
             "detector": detection_service.status(),
         },
@@ -429,7 +493,10 @@ def health_dependencies() -> dict[str, object]:
 
 
 @app.get("/zones")
-def get_zones() -> list[dict[str, object]]:
+def get_zones(
+    store_id: str = Query(default="store-001"), camera_id: str = Query(default="cam-01")
+) -> list[dict[str, object]]:
+    source = pipelines.get(store_id, camera_id)
     return [
         {
             "zone_id": z.zone_id,
@@ -440,12 +507,15 @@ def get_zones() -> list[dict[str, object]]:
             "x_max": z.x_max,
             "y_max": z.y_max,
         }
-        for z in pipeline.zone_engine.layout
+        for z in source.zone_engine.layout
     ]
 
 
 @app.get("/behavior/history")
-def behavior_history() -> list[dict[str, object]]:
+def behavior_history(
+    store_id: str = Query(default="store-001"), camera_id: str = Query(default="cam-01")
+) -> list[dict[str, object]]:
+    source = pipelines.get(store_id, camera_id)
     return [
         {
             "frame_index": s.frame_index,
@@ -454,8 +524,25 @@ def behavior_history() -> list[dict[str, object]]:
             "zone": s.zone,
             "confidence": s.confidence,
         }
-        for s in pipeline.behavior_analyzer.history[-50:]
+        for s in source.behavior_analyzer.history[-50:]
     ]
+
+
+@app.post("/demo/seed")
+def seed_demo_history(
+    x_api_token: str | None = Header(default=None, alias="X-API-Token"),
+    count: int = Query(default=48, ge=1, le=500),
+) -> dict[str, object]:
+    """Load a two-week, partly reviewed incident history (demo only)."""
+    _require_api_token(x_api_token)
+    if not DEMO_ENABLED:
+        raise HTTPException(status_code=403, detail="demo_disabled")
+    from src.agent.demo_data import build
+
+    items = build(count=count)
+    for item in items:
+        incident_manager._repository.upsert_incident(item)
+    return {"seeded": len(items)}
 
 
 @app.post("/demo/run")
@@ -463,7 +550,9 @@ def run_demo_scenario(x_api_token: str | None = Header(default=None, alias="X-AP
     """Simulates a realistic multi-stage theft scenario with behavioral
     progression through store zones, triggering the full reasoning pipeline."""
     _require_api_token(x_api_token)
-    now = datetime.now(timezone.utc)
+    if not DEMO_ENABLED:
+        raise HTTPException(status_code=403, detail="demo_disabled")
+    now = datetime.now(UTC)
     scenario = [
         {"t": 0, "x": 0.1, "y": 0.15, "vis": True, "hand": False, "motion": 0.1, "head": 0.1, "linger": 0},
         {"t": 1, "x": 0.25, "y": 0.2, "vis": True, "hand": False, "motion": 0.15, "head": 0.1, "linger": 5},

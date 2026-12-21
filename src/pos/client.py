@@ -1,6 +1,6 @@
 import os
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import httpx
 
@@ -10,6 +10,9 @@ class POSMatchResult:
     matched: bool
     transaction_id: str | None
     reason: str
+    # False when the POS could not be queried. "Not matched" and "could not
+    # check" are different facts and must not be scored the same way.
+    available: bool = True
 
 
 class POSClient:
@@ -21,15 +24,24 @@ class POSClient:
         try:
             observed_at = datetime.fromisoformat(observed_at_utc.replace("Z", "+00:00"))
         except ValueError:
-            observed_at = datetime.now(timezone.utc)
+            observed_at = datetime.now(UTC)
         lower_bound = observed_at - timedelta(seconds=window_seconds)
         upper_bound = observed_at + timedelta(seconds=window_seconds)
 
         try:
             with httpx.Client(timeout=self.timeout_seconds) as client:
+                # Ask for scans around the moment the item disappeared, not
+                # around "now". Events reach this client late whenever the
+                # queue backs up or footage is replayed, and a window anchored
+                # on the current time then misses the real scan and turns a
+                # paying customer into a theft incident.
                 response = client.get(
                     f"{self.base_url}/transactions/recent",
-                    params={"sku": sku, "window_seconds": window_seconds},
+                    params={
+                        "sku": sku,
+                        "window_seconds": window_seconds,
+                        "around": observed_at.isoformat(),
+                    },
                 )
                 response.raise_for_status()
                 payload = response.json()
@@ -37,7 +49,8 @@ class POSClient:
             return POSMatchResult(
                 matched=False,
                 transaction_id=None,
-                reason=f"POS service unavailable: {exc.__class__.__name__}",
+                reason=f"POS service unavailable ({exc.__class__.__name__}); scan not verified.",
+                available=False,
             )
 
         transactions = payload.get("transactions", [])

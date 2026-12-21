@@ -99,3 +99,37 @@ class VisionPipeline:
         if zone.zone_type.value == "exit":
             return MicroBehavior.MOVED_TO_EXIT
         return MicroBehavior.IDLE
+
+
+class PipelineRegistry:
+    """
+    One pipeline per (store, camera).
+
+    The service used to run every camera through a single VisionPipeline, so
+    the detector's "item was last visible at frame N" state, the behaviour
+    history and the trajectories of different cameras were mixed together:
+    a pickup seen on camera A plus a disappearance on camera B could raise an
+    incident on B. Each camera now has its own state.
+    """
+
+    def __init__(self, max_cameras: int = 256) -> None:
+        self._pipelines: dict[tuple[str, str], VisionPipeline] = {}
+        self._max = max_cameras
+
+    def get(self, store_id: str = "store-001", camera_id: str = "cam-01") -> VisionPipeline:
+        key = (store_id or "store-001", camera_id or "cam-01")
+        pipe = self._pipelines.get(key)
+        if pipe is None:
+            if len(self._pipelines) >= self._max:
+                # Drop the oldest camera rather than grow without bound.
+                self._pipelines.pop(next(iter(self._pipelines)))
+            pipe = self._pipelines[key] = VisionPipeline()
+        return pipe
+
+    def cameras(self) -> list[tuple[str, str]]:
+        return list(self._pipelines)
+
+    def recent_events(self, count: int = 20) -> list[tuple[tuple[str, str], SuspiciousEvent]]:
+        merged = [(key, e) for key, p in self._pipelines.items() for e in p.recent_events(count)]
+        merged.sort(key=lambda kv: kv[1].timestamp_utc)
+        return merged[-count:]

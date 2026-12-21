@@ -7,7 +7,6 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-
 COCO128_URL = "https://github.com/ultralytics/assets/releases/download/v0.0.0/coco128.zip"
 
 # COCO class ids -> compact retail class ids

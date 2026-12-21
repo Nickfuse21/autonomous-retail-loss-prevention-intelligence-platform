@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from fastapi.testclient import TestClient
 
@@ -19,7 +19,7 @@ def _seed_incident(repo: IncidentRepository, incident_id: str = "inc_test_001") 
         event_id="evt-1",
         event_type="suspected_item_disappearance",
         observed_sku="sku-apple-001",
-        observed_at_utc=datetime.now(timezone.utc).isoformat(),
+        observed_at_utc=datetime.now(UTC).isoformat(),
         confidence=0.82,
         pos_match=False,
         transaction_id=None,
@@ -38,7 +38,7 @@ def _seed_incident(repo: IncidentRepository, incident_id: str = "inc_test_001") 
             AuditEvent(
                 event_type="incident_created",
                 actor="system",
-                timestamp_utc=datetime.now(timezone.utc).isoformat(),
+                timestamp_utc=datetime.now(UTC).isoformat(),
                 details={"seeded": True},
             )
         ],
