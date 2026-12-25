@@ -23,6 +23,9 @@
       <a href="#queue" data-view="queue" class="on">
         <svg viewBox="0 0 20 20"><path d="M3 5h14M3 10h14M3 15h9"/></svg>Review queue<b id="navQueue">0</b>
       </a>
+      <a href="#cases" data-view="cases">
+        <svg viewBox="0 0 20 20"><path d="M2.5 6a1.5 1.5 0 0 1 1.5-1.5h3.5l2 2H16A1.5 1.5 0 0 1 17.5 8v6A1.5 1.5 0 0 1 16 15.5H4A1.5 1.5 0 0 1 2.5 14z"/></svg>Cases
+      </a>
       <a href="#live" data-view="live">
         <svg viewBox="0 0 20 20"><rect x="2.5" y="5" width="11" height="10" rx="2"/><path d="M13.5 8.5l4-2v7l-4-2"/></svg>Live camera
       </a>
@@ -64,7 +67,7 @@
         <div class="actions">
           <button class="btn" id="seedBtn" type="button">Load sample history</button>
           <button class="btn" id="simBtn" type="button">Simulate incident</button>
-          <a class="btn" id="exportBtn" href="/incidents/export.csv">Export CSV</a>
+          <button class="btn" id="exportBtn" type="button">Export CSV</button>
         </div>
       </header>
 
@@ -130,14 +133,46 @@
                 <button class="btn danger" data-action="approve" type="button">Confirm theft</button>
                 <button class="btn" data-action="false_positive" type="button">False alarm</button>
                 <button class="btn" data-action="escalate_security" type="button">Escalate to security</button>
-                <a class="btn ghost" id="dBundle" href="#">Evidence bundle</a>
+                <button class="btn ghost" id="dBundle" type="button">Evidence bundle</button>
               </div>
               <p class="decided" id="dDecided" hidden></p>
+              <div class="decide-row" id="dCase" hidden></div>
             </div>
 
             <h3>Audit trail</h3>
             <ol class="audit" id="dAudit"></ol>
           </div>
+        </article>
+      </div>
+    </section>
+
+    <!-- ============ CASES ============ -->
+    <section class="view" id="view-cases" hidden aria-labelledby="cTitle">
+      <header class="head">
+        <div>
+          <h1 id="cTitle">Cases</h1>
+          <p class="sub">Group confirmed incidents that belong together, keep their evidence, and hand over one report.</p>
+        </div>
+      </header>
+      <div class="split">
+        <div class="panel listpanel">
+          <form class="newcase" id="newCase">
+            <input id="newCaseTitle" maxlength="120" required placeholder="Name a new case, e.g. Razor blades, March" aria-label="Case title" autocomplete="off">
+            <button class="btn primary" type="submit">Open case</button>
+          </form>
+          <div class="table-wrap">
+            <table class="queue">
+              <thead><tr><th>Case</th><th class="r">Incidents</th><th class="r">Value</th><th>Status</th></tr></thead>
+              <tbody id="caseBody"></tbody>
+            </table>
+            <div class="empty" id="caseEmpty" hidden>
+              <strong>No cases yet</strong>
+              <p>Open one above, then add incidents your team has confirmed.</p>
+            </div>
+          </div>
+        </div>
+        <article class="panel detail" id="caseDetail" aria-live="polite">
+          <div class="empty"><strong>Select a case</strong><p>Its incidents, value and history appear here.</p></div>
         </article>
       </div>
     </section>

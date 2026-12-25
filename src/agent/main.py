@@ -7,17 +7,20 @@ import time
 from collections import defaultdict, deque
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Annotated, Literal
 from uuid import uuid4
 
 import httpx
-from fastapi import FastAPI, Header, HTTPException, Query, Request, Response
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StringConstraints
 
 from src.agent.copilot import AgenticCopilotService
 from src.incidents import analytics
+from src.incidents.case_report import render as render_case_report
+from src.incidents.cases import MAX_INCIDENTS, CaseError
 from src.incidents.manager import IncidentManager, ReviewError
 from src.vision.detection_service import DetectionService
 from src.vision.detector import SuspiciousEvent
@@ -70,11 +73,11 @@ if not _logger.handlers:
 # explicitly enabled.
 DEMO_ENABLED = os.getenv("DEMO_ENABLED", "true" if APP_ENV == "development" else "false").strip().lower() == "true"
 
-app = FastAPI(title="Retail Loss Prevention Intelligence Platform", version="0.6.0")
+app = FastAPI(title="Retail Loss Prevention Intelligence Platform", version="0.7.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=CORS_ALLOWED_ORIGINS,
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )
 pipelines = PipelineRegistry()
@@ -139,6 +142,7 @@ def health() -> dict[str, object]:
             "copilot",
             "evidence_export",
             "theft_hot_spots",
+            "case_files",
         ],
     }
 
@@ -429,7 +433,133 @@ def get_incident(incident_id: str) -> dict[str, object]:
     found = incident_manager._repository.get_incident(incident_id)
     if found is None:
         raise HTTPException(status_code=404, detail="incident_not_found")
-    return found.model_dump()
+    return {**found.model_dump(), "case_id": incident_manager.cases.assigned_incidents().get(incident_id)}
+
+
+CaseTitle = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
+CaseRef = Annotated[str, StringConstraints(strip_whitespace=True, max_length=120)]
+IncidentIds = Annotated[list[str], Field(max_length=MAX_INCIDENTS)]
+
+
+class CaseCreateIn(BaseModel):
+    title: CaseTitle
+    incident_ids: IncidentIds = Field(default_factory=list)
+    reference: CaseRef | None = None
+    notes: str | None = Field(default=None, max_length=5000)
+    actor: str | None = Field(default=None, max_length=64)
+
+
+class CaseUpdateIn(BaseModel):
+    title: CaseTitle | None = None
+    reference: CaseRef | None = None
+    notes: str | None = Field(default=None, max_length=5000)
+    status: Literal["open", "closed"] | None = None
+    actor: str | None = Field(default=None, max_length=64)
+
+
+class CaseIncidentsIn(BaseModel):
+    incident_ids: IncidentIds = Field(min_length=1)
+    actor: str | None = Field(default=None, max_length=64)
+
+
+_CASE_ERROR_STATUS = {
+    "case_not_found": 404,
+    "incident_not_found": 404,
+    "incident_not_in_case": 404,
+    "too_many_incidents": 422,
+}
+
+
+@app.exception_handler(CaseError)
+def _case_error(_request: Request, exc: CaseError) -> JSONResponse:
+    # Everything not listed is a conflict with the current state of the case.
+    return JSONResponse(
+        status_code=_CASE_ERROR_STATUS.get(exc.code, 409),
+        content={"detail": exc.code, "incident_ids": exc.incident_ids},
+    )
+
+
+def _case_reader(
+    x_api_token: str | None = Header(default=None, alias="X-API-Token"),
+    x_actor_role: str | None = Header(default=None, alias="X-Actor-Role"),
+) -> str:
+    _require_api_token(x_api_token)
+    _require_authorized_role(x_actor_role, AUTHZ_EXPORT_ROLES)
+    return (x_actor_role or "").strip()[:64] or "operator"
+
+
+def _case_editor(
+    x_api_token: str | None = Header(default=None, alias="X-API-Token"),
+    x_actor_role: str | None = Header(default=None, alias="X-Actor-Role"),
+) -> str:
+    _require_api_token(x_api_token)
+    _require_authorized_role(x_actor_role, AUTHZ_REVIEW_ROLES)
+    return (x_actor_role or "").strip()[:64] or "operator"
+
+
+def _actor(given: str | None, role: str) -> str:
+    return (given or "").strip() or role
+
+
+@app.get("/cases")
+def list_cases(
+    status: Literal["open", "closed"] | None = Query(default=None), _role: str = Depends(_case_reader)
+) -> dict[str, object]:
+    return {
+        "items": incident_manager.cases.list(status),
+        "assigned": incident_manager.cases.assigned_incidents(),
+    }
+
+
+@app.post("/cases", status_code=201)
+def create_case(payload: CaseCreateIn, role: str = Depends(_case_editor)) -> dict[str, object]:
+    """Open a case, optionally with confirmed incidents already in it."""
+    case = incident_manager.cases.create(
+        payload.title, payload.incident_ids, _actor(payload.actor, role), payload.reference, payload.notes
+    )
+    return incident_manager.cases.detail(case.case_id)
+
+
+@app.get("/cases/{case_id}")
+def get_case(case_id: str, _role: str = Depends(_case_reader)) -> dict[str, object]:
+    return incident_manager.cases.detail(case_id)
+
+
+@app.patch("/cases/{case_id}")
+def update_case(case_id: str, payload: CaseUpdateIn, role: str = Depends(_case_editor)) -> dict[str, object]:
+    changes = payload.model_dump(exclude_unset=True, exclude={"actor"})
+    if "title" in changes and changes["title"] is None:
+        raise HTTPException(status_code=422, detail="title_required")
+    incident_manager.cases.update(case_id, changes, _actor(payload.actor, role))
+    return incident_manager.cases.detail(case_id)
+
+
+@app.post("/cases/{case_id}/incidents")
+def add_case_incidents(
+    case_id: str, payload: CaseIncidentsIn, role: str = Depends(_case_editor)
+) -> dict[str, object]:
+    incident_manager.cases.add_incidents(case_id, payload.incident_ids, _actor(payload.actor, role))
+    return incident_manager.cases.detail(case_id)
+
+
+@app.delete("/cases/{case_id}/incidents/{incident_id}")
+def remove_case_incident(case_id: str, incident_id: str, role: str = Depends(_case_editor)) -> dict[str, object]:
+    incident_manager.cases.remove_incident(case_id, incident_id, role)
+    return incident_manager.cases.detail(case_id)
+
+
+@app.post("/cases/{case_id}/report")
+def export_case_report(
+    case_id: str,
+    format: Literal["html", "json"] = Query(default="html"),
+    role: str = Depends(_case_reader),
+) -> Response:
+    """The whole case as one file. A POST because every export is written to the audit trail."""
+    report = incident_manager.cases.report(case_id, role)
+    headers = {"Content-Disposition": f'attachment; filename="{report["case"]["case_id"]}.{format}"'}
+    if format == "json":
+        return JSONResponse(content=report, headers=headers)
+    return HTMLResponse(content=render_case_report(report), headers=headers)
 
 
 @app.get("/analytics/summary")

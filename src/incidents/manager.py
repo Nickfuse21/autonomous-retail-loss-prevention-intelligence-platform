@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 from src.alerts.slack import SlackNotifier
+from src.incidents.cases import CaseService
 from src.incidents.catalog import item_value
 from src.incidents.clipper import IncidentClipper
 from src.incidents.models import (
@@ -40,6 +41,7 @@ class IncidentManager:
         self._notifier = SlackNotifier()
         self._reasoning_builder = ReasoningChainBuilder()
         self._repository = IncidentRepository()
+        self.cases = CaseService(self._repository)
         self._retention_days = max(7, int(os.getenv("INCIDENT_RETENTION_DAYS", "90")))
 
     def process_event(
