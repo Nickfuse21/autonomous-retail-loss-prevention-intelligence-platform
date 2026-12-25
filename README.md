@@ -45,6 +45,24 @@ This platform is built around the review loop, not the detector:
   management, SIEM or ticketing; CSV and JSON evidence exports with a full
   audit trail.
 
+## What's new in 0.7
+
+**Case files.** The same person or group is often behind several incidents, and what a manager or the police need is one file, not five exports.
+
+<p align="center">
+  <img src="assets/console-cases.jpg" alt="Cases: a case with four confirmed incidents, its police reference, notes and the report button" width="100%" />
+</p>
+
+- Put confirmed incidents in a case, with notes and a police or ticket reference. The case shows total value, stores and time span.
+- Download one printable report: timeline, till check, decision and reviewer for every incident.
+- The report carries a SHA-256 for every record and clip. The console says whether anything changed since the last report, and each export is in the case history with its hash.
+- Evidence in an open case is kept past `INCIDENT_RETENTION_DAYS`. After closing, it is kept for one more retention period and then deleted with the case.
+- Only confirmed incidents can be added, and people choose them. The system does not match or identify anyone.
+
+To check a record hash, take the incident from `POST /cases/{id}/report?format=json`, write it as JSON with sorted keys, no spaces and unescaped UTF-8, and hash it with SHA-256.
+
+**Fixed:** Evidence bundle and Export CSV failed in the console outside development, because a link cannot send the role header. They now download like every other request, and the API token is no longer put in the URL.
+
 ## What's new in 0.6
 
 | | |
@@ -272,6 +290,9 @@ Endpoints:
 - `GET /` operator console
 - `GET /incidents/queue` open alerts in review order, with age and SLA flags
 - `GET /incidents/{incident_id}` one incident with its reasoning chain and audit trail
+- `GET /cases`, `POST /cases`, `GET /cases/{case_id}`, `PATCH /cases/{case_id}` list, open, read, edit, close and reopen cases
+- `POST /cases/{case_id}/incidents`, `DELETE /cases/{case_id}/incidents/{incident_id}` add confirmed incidents or remove one
+- `POST /cases/{case_id}/report?format=html|json` the case as one file; written to the case history
 - `GET /analytics/summary?days=30` precision overall and per camera, value confirmed and at risk, time to review, threshold advice
 - `POST /demo/seed` load a two-week sample history (development / `DEMO_ENABLED`)
 - `POST /demo/run` run multi-stage theft scenario with zone progression
@@ -344,6 +365,7 @@ Sensitive routes that support API token:
 - `POST /incidents/{incident_id}/review`
 - `POST /demo/run`, `POST /demo/seed` (and both are off outside development unless `DEMO_ENABLED=true`)
 - `GET /incidents/export.csv`
+- everything under `/cases`: reading and reports need an export role, changes need a review role
 - `GET /incidents/{incident_id}/evidence`
 
 Production governance headers:
@@ -382,10 +404,11 @@ reject timestamps older than a few minutes.
 
 ## Validation status
 
-- 43 automated tests passing (`pytest`), lint clean (`ruff`)
+- 59 automated tests passing (`pytest`), lint clean (`ruff`)
 - Review operations: queue ranking, SLA flags, precision, threshold recommendation, distinct review errors, decision preserved on notes
 - POS correctness: outage → needs review, event-anchored window, single verdict function
 - Multi-camera isolation, auth on observations, CSV formula neutralisation
+- Case files: confirmed incidents only, one case per incident, recomputable hashes, escaped report, retention hold, roles
 - Slack + signed webhook delivery and failure reporting, clip centring
 - Behavior engine tests (sequence matching + normal behavior rejection)
 - Zone engine tests (exit/checkout trajectory classification)

@@ -167,6 +167,27 @@ kbd { font: 11px var(--mono); border: 1px solid var(--line-2); border-bottom-wid
 .audit li { display: grid; grid-template-columns: 130px 1fr; gap: 10px; padding: 6px 0; border-top: 1px solid var(--line); color: var(--text-2); }
 .audit time { font-family: var(--mono); color: var(--text-3); font-size: 11.5px; }
 
+/* ---------- cases ---------- */
+.newcase { display: flex; gap: 8px; padding: 12px; border-bottom: 1px solid var(--line); }
+.newcase input, .caseform input, .caseform textarea { width: 100%; min-width: 0; background: var(--panel-2); border: 1px solid var(--line-2); border-radius: 8px; padding: 6px 10px; }
+.caseform { display: grid; gap: 10px; justify-items: start; }
+.caseform label { width: 100%; }
+.caseform label span { display: block; font-size: 12px; color: var(--text-3); margin-bottom: 4px; }
+.caseform textarea { min-height: 64px; resize: vertical; }
+.item.casename b { white-space: normal; }
+#caseDetail h2, #caseDetail p { overflow-wrap: anywhere; }
+#caseDetail .d-head > .tag { align-self: flex-start; }
+.prewrap { white-space: pre-line; }
+.decided.changed { color: var(--risk-md); }
+.caselist { list-style: none; margin: 0 0 10px; padding: 0; font-size: 13px; }
+.caselist li { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 0; border-top: 1px solid var(--line); }
+.caselist li:first-child { border-top: 0; }
+.caselist small { display: block; color: var(--text-3); font-size: 12px; }
+.caselist label { display: flex; align-items: center; gap: 10px; flex: 1; cursor: pointer; }
+.caselist input { accent-color: var(--accent); }
+.candidates { border: 1px solid var(--line); border-radius: 10px; padding: 8px 12px 12px; background: var(--panel-2); }
+.candidates .caselist { max-height: 260px; overflow: auto; }
+
 /* ---------- live ---------- */
 .live { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(280px, 1fr); gap: 14px; align-items: start; }
 .feed { padding: 0; overflow: hidden; }
@@ -215,14 +236,14 @@ kbd { font: 11px var(--mono); border: 1px solid var(--line-2); border-bottom-wid
 
 /* ---------- responsive ---------- */
 @media (max-width: 1180px) {
-  .split, .live { grid-template-columns: 1fr; }
+  .split, .live { grid-template-columns: minmax(0, 1fr); }
   .detail { position: static; max-height: none; }
   .kpis { grid-template-columns: repeat(2, 1fr); }
 }
 @media (max-width: 760px) {
-  .app { grid-template-columns: 1fr; }
+  .app { grid-template-columns: minmax(0, 1fr); align-content: start; }
   .side { position: static; height: auto; flex-direction: row; flex-wrap: wrap; align-items: center; padding: 12px; gap: 10px; }
-  .nav { flex-direction: row; flex: 1 0 100%; overflow-x: auto; }
+  .nav { flex-direction: row; flex: 1 0 100%; min-width: 0; overflow-x: auto; }
   .field, .health, .linkish { display: none; }
   .main { padding: 18px 14px 32px; }
   .head { flex-direction: column; align-items: flex-start; }

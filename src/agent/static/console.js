@@ -17,6 +17,7 @@ const state = {
   selected: null,
   store: localStorage.getItem("rg-store") || "",
   summary: null,
+  caseId: null,
   sla: 15,
 };
 
@@ -44,6 +45,35 @@ async function api(path, opts = {}) {
   return type.includes("json") ? res.json() : res.text();
 }
 
+// Links cannot send the token and role headers, so files are fetched like any other request.
+async function download(path, fallbackName, opts = {}) {
+  const res = await fetch(path, { ...opts, headers: headers() });
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    throw new Error(errorText(body.detail || `HTTP ${res.status}`));
+  }
+  const name = /filename="?([^";]+)/.exec(res.headers.get("content-disposition") || "")?.[1] || fallbackName;
+  const url = URL.createObjectURL(await res.blob());
+  const a = el("a");
+  a.href = url;
+  a.download = name;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+  return name;
+}
+
+const ERRORS = {
+  insufficient_role: "Your role does not allow this",
+  invalid_api_token: "The API token was not accepted",
+  case_closed: "This case is closed. Reopen it to make changes",
+  case_empty: "Add an incident before making a report",
+  incident_in_other_case: "Already in another case",
+  incident_not_confirmed: "Only confirmed incidents can be added",
+};
+const errorText = (code) => ERRORS[code] || String(code).replace(/_/g, " ");
+
 function toast(msg) {
   const t = $("#toast");
   t.textContent = msg;
@@ -65,6 +95,7 @@ const minutesSince = (iso) => (Date.now() - new Date(iso).getTime()) / 60000;
 const riskColor = (c) => c >= 0.8 ? "var(--risk-hi)" : c >= 0.6 ? "var(--risk-md)" : "var(--risk-lo)";
 const skuName = (sku) => sku.replace(/^sku-/, "").replace(/-\d+$/, "").replace(/-/g, " ");
 const statusTag = (s) => ({ escalated: ["Escalated", "hi"], needs_review: ["Needs review", "warn"], resolved: ["Resolved", "ok"] }[s] || [s, ""]);
+const CONFIRMED = new Set(["approved", "escalated_security"]);
 const reviewTag = (s) => ({ approved: ["Theft confirmed", "hi"], escalated_security: ["With security", "hi"], dismissed: ["False alarm", "ok"], reviewed: ["Reviewed", ""] }[s] || null);
 
 // ---------- theme ----------
@@ -79,7 +110,11 @@ $("#themeBtn").addEventListener("click", () => {
   applyTheme(next);
 });
 $("#role").value = localStorage.getItem("rg-role") || "manager";
-$("#role").addEventListener("change", (e) => { localStorage.setItem("rg-role", e.target.value); renderDecision(); });
+$("#role").addEventListener("change", (e) => {
+  localStorage.setItem("rg-role", e.target.value);
+  renderDecision();
+  if (state.view === "cases") loadCases().catch(caseListError);
+});
 
 // ---------- routing ----------
 function show(view) {
@@ -88,6 +123,7 @@ function show(view) {
   $$(".nav a").forEach((a) => a.classList.toggle("on", a.dataset.view === view));
   if (view === "insights") loadInsights();
   if (view === "live") loadZones();
+  if (view === "cases") loadCases().catch(caseListError);
 }
 window.addEventListener("hashchange", () => show(location.hash.slice(1) || "queue"));
 
@@ -271,7 +307,6 @@ function renderDetail() {
   const snap = i.evidence_package?.detector_snapshot || {};
   ev.append(el("p", null, `Detector ${snap.detector_confidence != null ? Number(snap.detector_confidence).toFixed(2) : "n/a"} · frame ${snap.source_frame_index ?? "n/a"}`));
   ev.append(el("p", "mono", (i.clip_path || "").split(/[\\/]/).pop()));
-  $("#dBundle").href = `/incidents/${encodeURIComponent(i.incident_id)}/evidence`;
 
   // audit
   const audit = $("#dAudit");
@@ -299,6 +334,53 @@ function renderDecision() {
     ? `Decided: ${reviewTag(current.review_status)?.[0] || current.review_status}${current.review_notes ? ` · “${current.review_notes}”` : ""}`
     : "Switch to Store manager to record a decision.";
   $("#dNotes").value = "";
+  renderCasePicker();
+}
+
+$("#dBundle").addEventListener("click", async () => {
+  if (!current) return;
+  const id = current.incident_id;
+  try {
+    await download(`/incidents/${encodeURIComponent(id)}/evidence`, `${id}.json`);
+  } catch (e) { toast(`Could not download: ${e.message}`); }
+});
+
+// Under a confirmed incident: the case it is in, or a way to put it in one.
+async function renderCasePicker() {
+  const box = $("#dCase");
+  box.hidden = true;
+  const incident = current;
+  if (!incident || !CONFIRMED.has(incident.review_status)) return;
+  let cases;
+  try { cases = await api("/cases"); } catch { return; }
+  if (current !== incident) return;
+  const inCase = cases.assigned[incident.incident_id];
+  box.replaceChildren();
+  if (inCase) {
+    const c = cases.items.find((x) => x.case_id === inCase);
+    const open = el("button", "btn", `In case: ${c ? c.title : inCase}`);
+    open.type = "button";
+    open.addEventListener("click", () => { state.caseId = inCase; location.hash = "cases"; });
+    box.append(open);
+  } else {
+    const openCases = cases.items.filter((c) => c.status === "open");
+    if ($("#role").value !== "manager" || !openCases.length) return;
+    const sel = el("select", "btn");
+    sel.setAttribute("aria-label", "Case");
+    openCases.forEach((c) => sel.append(new Option(c.title, c.case_id)));
+    const add = el("button", "btn", "Add to case");
+    add.type = "button";
+    add.addEventListener("click", async () => {
+      add.disabled = true;
+      try {
+        await addToCase(sel.value, [incident.incident_id]);
+        toast(`Added to ${sel.selectedOptions[0].text}`);
+      } catch (e) { toast(errorText(e.message)); }
+      renderCasePicker();
+    });
+    box.append(sel, add);
+  }
+  box.hidden = false;
 }
 
 async function decide(action) {
@@ -351,9 +433,227 @@ $("#simBtn").addEventListener("click", async () => {
     await loadQueue();
   } catch (e) { toast(e.status === 403 ? "Simulation is disabled on this server" : e.message); }
 });
-$("#exportBtn").addEventListener("click", (e) => {
-  const token = localStorage.getItem("rg-token");
-  if (token) { e.preventDefault(); location.href = `/incidents/export.csv?api_token=${encodeURIComponent(token)}`; }
+$("#exportBtn").addEventListener("click", async () => {
+  try { await download("/incidents/export.csv", "incidents_export.csv"); }
+  catch (e) { toast(`Could not export: ${e.message}`); }
+});
+
+// ---------- cases ----------
+const actorName = () => $("#role").selectedOptions[0].text;
+const casePath = (id, rest = "") => `/cases/${encodeURIComponent(id)}${rest}`;
+const addToCase = (id, incidentIds) => api(casePath(id, "/incidents"), {
+  method: "POST", body: JSON.stringify({ incident_ids: incidentIds, actor: actorName() }),
+});
+const shortDate = (iso) => iso ? new Date(iso).toLocaleDateString([], { day: "numeric", month: "short" }) : "";
+const button = (label, cls, onClick) => {
+  const b = el("button", `btn ${cls}`.trim(), label);
+  b.type = "button";
+  b.addEventListener("click", onClick);
+  return b;
+};
+
+function caseListError(e) {
+  $("#newCase").hidden = $("#role").value !== "manager";
+  $("#caseBody").replaceChildren();
+  $("#caseEmpty").hidden = false;
+  $("#caseEmpty strong").textContent = "Cases could not be loaded";
+  $("#caseEmpty p").textContent = errorText(e.message);
+  const note = el("div", "empty");
+  note.append(el("strong", null, "Nothing to show"));
+  $("#caseDetail").replaceChildren(note);
+}
+
+async function loadCases() {
+  const { items } = await api("/cases");
+  const body = $("#caseBody");
+  body.replaceChildren();
+  $("#caseEmpty").hidden = items.length > 0;
+  $("#caseEmpty strong").textContent = "No cases yet";
+  $("#caseEmpty p").textContent = "Open one above, then add incidents your team has confirmed.";
+  const canEdit = $("#role").value === "manager";
+  $("#newCase").hidden = !canEdit;
+  if (!items.some((c) => c.case_id === state.caseId)) state.caseId = items[0]?.case_id || null;
+  items.forEach((c) => {
+    const tr = el("tr");
+    tr.dataset.id = c.case_id;
+    tr.classList.toggle("sel", c.case_id === state.caseId);
+    const name = el("td", "item casename");
+    const span = c.incident_count
+      ? `${[...new Set([shortDate(c.first_incident_utc), shortDate(c.last_incident_utc)])].join(" to ")} · ${c.stores.join(", ")}`
+      : "No incidents yet";
+    name.append(el("b", null, c.title), el("small", null, span));
+    const st = el("td");
+    st.append(el("span", `tag ${c.status === "open" ? "warn" : ""}`, c.status === "open" ? "Open" : "Closed"));
+    tr.append(name, el("td", "r mono", String(c.incident_count)), el("td", "r mono", money(c.total_value)), st);
+    tr.addEventListener("click", () => openCase(c.case_id));
+    body.append(tr);
+  });
+  if (state.caseId) await openCase(state.caseId);
+}
+
+async function openCase(id) {
+  state.caseId = id;
+  $$("#caseBody tr").forEach((tr) => tr.classList.toggle("sel", tr.dataset.id === id));
+  try { renderCase(await api(casePath(id))); }
+  catch (e) { toast(errorText(e.message)); }
+}
+
+// Runs one change, then shows the case as the server now has it.
+async function changeCase(fn, done) {
+  try {
+    await fn();
+    if (done) toast(done);
+    await loadCases();
+  } catch (e) { toast(errorText(e.message)); }
+}
+
+function renderCase(c) {
+  const box = $("#caseDetail");
+  const open = c.status === "open";
+  const canEdit = $("#role").value === "manager";
+  const patch = (body) => api(casePath(c.case_id), { method: "PATCH", body: JSON.stringify({ ...body, actor: actorName() }) });
+  box.replaceChildren();
+
+  const head = el("header", "d-head");
+  const title = el("div");
+  title.append(el("p", "d-id mono", c.case_id), el("h2", null, c.title),
+    el("p", "d-meta", `${c.incident_count} incident${c.incident_count === 1 ? "" : "s"} · ${money(c.total_value)}${c.stores.length ? ` · ${c.stores.join(", ")}` : ""}`));
+  head.append(title, el("span", `tag ${open ? "warn" : ""}`, open ? "Open" : "Closed"));
+  box.append(head);
+
+  const row = el("div", "decide-row");
+  const report = button("Download report", "primary", async () => {
+    report.disabled = true;
+    try {
+      toast(`Saved ${await download(casePath(c.case_id, "/report"), `${c.case_id}.html`, { method: "POST" })}`);
+      await openCase(c.case_id);
+    } catch (e) { toast(e.message); report.disabled = false; }
+  });
+  report.disabled = !c.incident_count || $("#role").value === "analyst";
+  row.append(report);
+  if (canEdit) {
+    row.append(open
+      ? button("Close case", "", () => changeCase(() => patch({ status: "closed" }), "Case closed"))
+      : button("Reopen case", "", () => changeCase(() => patch({ status: "open" }), "Case reopened")));
+  }
+  box.append(row);
+  if (c.last_report_at_utc) {
+    box.append(el("p", `decided${c.changed_since_report ? " changed" : ""}`, c.changed_since_report
+      ? `The case or its evidence changed after the last report (${new Date(c.last_report_at_utc).toLocaleString()}).`
+      : `Nothing has changed since the last report (${new Date(c.last_report_at_utc).toLocaleString()}).`));
+  }
+
+  // details
+  box.append(el("h3", null, "Details"));
+  if (open && canEdit) {
+    const form = el("form", "caseform");
+    const field = (label, node, name, value, max) => {
+      const l = el("label");
+      node.name = name; node.value = value || ""; node.maxLength = max;
+      l.append(el("span", null, label), node);
+      form.append(l);
+    };
+    field("Title", el("input"), "title", c.title, 120);
+    field("Police or ticket reference", el("input"), "reference", c.reference, 120);
+    field("Notes", el("textarea"), "notes", c.notes, 5000);
+    form.elements.title.required = true;
+    const save = el("button", "btn", "Save details");
+    form.append(save);
+    form.addEventListener("submit", (e) => {
+      e.preventDefault();
+      changeCase(() => patch(Object.fromEntries(new FormData(form))), "Saved");
+    });
+    box.append(form);
+  } else {
+    box.append(el("p", null, `Reference: ${c.reference || "none"}`), el("p", "prewrap", c.notes || "No notes."));
+  }
+
+  // incidents
+  box.append(el("h3", null, "Incidents"));
+  const list = el("ul", "caselist");
+  c.incidents.forEach((i) => {
+    const li = el("li");
+    const what = el("div");
+    what.append(el("b", null, `${skuName(i.observed_sku)} · ${money(i.item_value)}`),
+      el("small", null, `${new Date(i.observed_at_utc).toLocaleString([], { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })} · ${i.store_id} / ${i.camera_id}${i.pos_available ? "" : " · POS unverified"}`));
+    li.append(what);
+    if (open && canEdit) {
+      const rm = button("Remove", "ghost", () => changeCase(
+        () => api(casePath(c.case_id, `/incidents/${encodeURIComponent(i.incident_id)}`), { method: "DELETE" }), "Removed"));
+      li.append(rm);
+    }
+    list.append(li);
+  });
+  if (!c.incidents.length) list.append(el("li", "muted", "No incidents in this case yet."));
+  box.append(list);
+  if (open && canEdit) {
+    const add = button("Add confirmed incidents", "", () => showCandidates(c.case_id, add));
+    box.append(add);
+  }
+
+  // history
+  box.append(el("h3", null, "History"));
+  const audit = el("ol", "audit");
+  c.audit_timeline.slice().reverse().forEach((a) => {
+    const li = el("li");
+    const n = a.details.incidents;
+    const count = Array.isArray(n) ? n.length : n;
+    const extra = a.event_type === "report_exported" ? ` · SHA-256 ${a.details.manifest_sha256.slice(0, 12)}…` : "";
+    li.append(el("time", null, new Date(a.timestamp_utc).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })),
+      el("span", null, `${a.event_type.replace(/_/g, " ")}${count ? ` (${count})` : ""}${extra} · ${a.actor}`));
+    audit.append(li);
+  });
+  box.append(audit);
+}
+
+async function showCandidates(caseId, anchor) {
+  anchor.disabled = true;
+  let free;
+  try {
+    const [incidents, cases] = await Promise.all([api("/incidents?limit=1000"), api("/cases")]);
+    free = incidents.filter((i) => CONFIRMED.has(i.review_status) && !cases.assigned[i.incident_id]).reverse();
+  } catch (e) { toast(errorText(e.message)); anchor.disabled = false; return; }
+  if (state.caseId !== caseId || !anchor.isConnected) return;
+  const form = el("form", "candidates");
+  const list = el("ul", "caselist");
+  free.forEach((i) => {
+    const li = el("li");
+    const label = el("label");
+    const check = el("input");
+    check.type = "checkbox"; check.name = "id"; check.value = i.incident_id;
+    const what = el("div");
+    what.append(el("b", null, `${skuName(i.observed_sku)} · ${money(i.item_value)}`),
+      el("small", null, `${new Date(i.observed_at_utc).toLocaleString([], { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })} · ${i.store_id} / ${i.camera_id}${i.review_notes ? ` · “${i.review_notes}”` : ""}`));
+    label.append(check, what);
+    li.append(label);
+    list.append(li);
+  });
+  if (!free.length) list.append(el("li", "muted", "Every confirmed incident is already in a case."));
+  const submit = el("button", "btn primary", "Add selected");
+  submit.disabled = true;
+  const row = el("div", "decide-row");
+  row.append(submit, button("Cancel", "ghost", () => { form.replaceWith(anchor); anchor.disabled = false; }));
+  form.addEventListener("change", () => {
+    const n = new FormData(form).getAll("id").length;
+    submit.disabled = !n;
+    submit.textContent = n ? `Add ${n} incident${n === 1 ? "" : "s"}` : "Add selected";
+  });
+  form.addEventListener("submit", (e) => {
+    e.preventDefault();
+    changeCase(() => addToCase(caseId, new FormData(form).getAll("id")), "Added to the case");
+  });
+  form.append(list, row);
+  anchor.replaceWith(form);
+}
+
+$("#newCase").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const input = $("#newCaseTitle");
+  changeCase(async () => {
+    const c = await api("/cases", { method: "POST", body: JSON.stringify({ title: input.value, actor: actorName() }) });
+    state.caseId = c.case_id;
+    input.value = "";
+  }, "Case opened");
 });
 
 // ---------- health ----------

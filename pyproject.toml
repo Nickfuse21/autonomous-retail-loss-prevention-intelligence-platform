@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "autonomous-retail-loss-prevention-intelligence-platform"
-version = "0.6.0"
+version = "0.7.0"
 description = "Retail loss-prevention platform: behaviour, zone and POS reasoning with a review console and alert-quality analytics"
 readme = "README.md"
 requires-python = ">=3.11"
